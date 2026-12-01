@@ -1,7 +1,14 @@
+import numpy as np
 import streamlit as st
 import torch
 from PIL import Image
-from transformers import CLIPModel, CLIPProcessor, pipeline
+from transformers import (
+    AutoImageProcessor,
+    AutoModelForImageClassification,
+    CLIPModel,
+    CLIPProcessor,
+    MobileNetV2ImageProcessor,
+)
 
 st.set_page_config(page_title="AgriSense", page_icon="🌿", layout="centered")
 
@@ -21,16 +28,55 @@ GATE_LABELS = [
 ]
 
 
+class DiseaseClassifier:
+    """Loads the model directly (no transformers pipeline) so a missing or odd
+    preprocessor config in the model repo cannot crash the app."""
+
+    def __init__(self, repo):
+        self.model = AutoModelForImageClassification.from_pretrained(repo)
+        self.model.eval()
+        try:
+            self.processor = AutoImageProcessor.from_pretrained(repo)
+        except Exception:
+            self.processor = MobileNetV2ImageProcessor()  # standard MobileNetV2 preprocessing
+
+    def __call__(self, img, top_k=5):
+        inputs = self.processor(images=img, return_tensors="pt")
+        with torch.no_grad():
+            probs = self.model(**inputs).logits[0].softmax(dim=0)
+        scores, idx = probs.topk(min(top_k, probs.numel()))
+        id2label = self.model.config.id2label
+        return [
+            {"label": id2label[int(i)], "score": float(s)}
+            for s, i in zip(scores, idx)
+        ]
+
+
 @st.cache_resource(show_spinner="Loading models (first run takes a minute)...")
 def load_models():
-    classifier = pipeline("image-classification", model=DISEASE_MODEL)
-    clip = CLIPModel.from_pretrained(CLIP_MODEL)
-    processor = CLIPProcessor.from_pretrained(CLIP_MODEL)
-    clip.eval()
+    classifier = DiseaseClassifier(DISEASE_MODEL)
+    try:
+        clip = CLIPModel.from_pretrained(CLIP_MODEL)
+        processor = CLIPProcessor.from_pretrained(CLIP_MODEL)
+        clip.eval()
+    except Exception:  # low-memory host: fall back to a colour heuristic
+        clip, processor = None, None
     return classifier, clip, processor
 
 
+def green_fraction(img):
+    """Fallback gate: share of pixels that look like leaf tissue (green/yellow/brown-green)."""
+    small = img.resize((128, 128)).convert("HSV")
+    px = np.asarray(small).reshape(-1, 3).astype(float)
+    h, s, v = px[:, 0] * 360 / 255, px[:, 1] / 255, px[:, 2] / 255
+    leaf = (h >= 30) & (h <= 170) & (s > 0.15) & (v > 0.15)
+    return float(leaf.mean())
+
+
 def leaf_probability(img, clip, processor):
+    if clip is None:
+        frac = green_fraction(img)
+        return min(1.0, frac / 0.35), "something that is not a leaf"
     inputs = processor(text=GATE_LABELS, images=img, return_tensors="pt", padding=True)
     with torch.no_grad():
         probs = clip(**inputs).logits_per_image.softmax(dim=1)[0]
